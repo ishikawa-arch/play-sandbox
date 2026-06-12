@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>うみかぜキャッチ — PLAY デザイン見本</title>
+<style>
+  html,body{margin:0;padding:0;height:100%;background:#1a0e2e;overflow:hidden;
+    font-family:"Hiragino Maru Gothic ProN","Hiragino Kaku Gothic ProN","Yu Gothic UI",
+    "BIZ UDGothic",Meiryo,sans-serif;touch-action:manipulation;}
+  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;}
+  canvas{display:block;border-radius:12px;box-shadow:0 0 60px rgba(255,140,80,.35);}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="cv"></canvas></div>
+<script>
+"use strict";
+// ===== 基本セットアップ (論理座標 480x720) =====
+const W=480, H=720;
+const cv=document.getElementById("cv"), cx=cv.getContext("2d");
+function fit(){
+  const s=Math.min(innerWidth/W, innerHeight/H)*0.98;
+  cv.width=W; cv.height=H;
+  cv.style.width=(W*s)+"px"; cv.style.height=(H*s)+"px";
+}
+addEventListener("resize",fit); fit();
+
+// ===== サウンド (WebAudio・外部ファイルなし) =====
+let AC=null;
+function beep(freq,dur,type="sine",vol=0.18,slide=0){
+  try{
+    if(!AC) AC=new (window.AudioContext||window.webkitAudioContext)();
+    const t=AC.currentTime, o=AC.createOscillator(), g=AC.createGain();
+    o.type=type; o.frequency.setValueAtTime(freq,t);
+    if(slide) o.frequency.exponentialRampToValueAtTime(Math.max(40,freq+slide),t+dur);
+    g.gain.setValueAtTime(vol,t); g.gain.exponentialRampToValueAtTime(0.0001,t+dur);
+    o.connect(g); g.connect(AC.destination); o.start(t); o.stop(t+dur);
+  }catch(e){}
+}
+const sCatch =()=>{beep(660,.12,"triangle",.22); beep(990,.18,"sine",.14);};
+const sGold  =()=>{beep(523,.1,"triangle",.2); setTimeout(()=>beep(784,.12,"triangle",.2),70); setTimeout(()=>beep(1047,.22,"sine",.18),140);};
+const sSplash=()=>beep(220,.25,"sine",.10,-120);
+const sStart =()=>{beep(523,.12,"triangle",.2); setTimeout(()=>beep(659,.12,"triangle",.2),100); setTimeout(()=>beep(784,.2,"triangle",.2),200);};
+
+// ===== 入力 (1ボタン: 押す=右へ / はなす=左へ) =====
+let pressed=false, justPressed=false;
+function down(e){ if(!pressed) justPressed=true; pressed=true; if(e.cancelable)e.preventDefault(); }
+function up(e){ pressed=false; }
+addEventListener("pointerdown",down); addEventListener("pointerup",up);
+addEventListener("pointercancel",up);
+addEventListener("keydown",e=>{ if(!e.repeat) down(e); });
+addEventListener("keyup",up);
+
+// ===== ゲーム状態 =====
+const GAME_SEC=60;
+let scene="title";       // title / play / result
+let t=0, score=0, combo=0, comboT=0, timeLeft=GAME_SEC, caught=0;
+let basketX=W/2, basketVx=0;
+let items=[], parts=[], pops=[], waveT=0, shakeT=0;
+let clouds=[{x:60,y:90,s:1.2,v:9},{x:300,y:150,s:.8,v:6},{x:430,y:60,s:1,v:7.5}];
+let boats=[{x:90,p:0},{x:360,p:2.1}];
+let best=0;
+
+function resetPlay(){
+  score=0; combo=0; comboT=0; timeLeft=GAME_SEC; caught=0;
+  basketX=W/2; basketVx=0; items=[]; parts=[]; pops=[]; t=0;
+}
+
+// ===== 落下物の種類 =====
+const KINDS=[
+  {name:"りんご", pt:10,  r:24, freq:5, draw:drawApple},
+  {name:"みかん", pt:20,  r:21, freq:3, draw:drawOrange},
+  {name:"金の魚", pt:100, r:26, freq:1, draw:drawGoldfish},
+];
+function spawnItem(){
+  let pool=[]; KINDS.forEach(k=>{for(let i=0;i<k.freq;i++)pool.push(k);});
+  const k=pool[(Math.random()*pool.length)|0];
+  items.push({k, x:40+Math.random()*(W-80), y:-40,
+              vy:95+Math.random()*55, sway:Math.random()*6.28, swayAmp:14+Math.random()*18});
+}
+
+// ===== パーティクル / ポップ =====
+function burst(x,y,col,n=16,sp=160){
+  for(let i=0;i<n;i++){
+    const a=Math.random()*6.28, v=sp*(0.35+Math.random()*0.8);
+    parts.push({x,y,vx:Math.cos(a)*v,vy:Math.sin(a)*v-60,life:0.7+Math.random()*0.4,age:0,col,r:3+Math.random()*4});
+  }
+}
+function pop(x,y,txt,col){ pops.push({x,y,txt,col,age:0}); }
+
+// ===== メインループ =====
+let last=performance.now();
+function loop(now){
+  let dt=Math.min((now-last)/1000,0.05); last=now; t+=dt; waveT+=dt;
+  update(dt); render();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+function update(dt){
+  if(scene==="title"){
+    if(justPressed){ sStart(); resetPlay(); scene="play"; }
+  }
+  else if(scene==="play"){
+    timeLeft-=dt;
+    if(timeLeft<=0){ timeLeft=0; best=Math.max(best,score); scene="result"; sGold(); }
+    // かご移動 (押す=右 / はなす=左)。ふわっと加減速
+    const target = pressed? 300 : -300;
+    basketVx += (target-basketVx)*Math.min(1,dt*6);
+    basketX += basketVx*dt;
+    basketX=Math.max(58,Math.min(W-58,basketX));
+    // 出現ペース: 序盤ゆっくり→ほんの少しだけ早く
+    const interval = Math.max(0.55, 1.0 - t*0.012);
+    if(!update.next) update.next=0;
+    update.next-=dt;
+    if(update.next<=0){ spawnItem(); update.next=interval; }
+    // 落下物
+    const by=H-150;
+    for(let i=items.length-1;i>=0;i--){
+      const it=items[i];
+      it.y+=it.vy*dt; it.sway+=dt*2;
+      it.x+=Math.cos(it.sway)*it.swayAmp*dt;
+      // キャッチ判定
+      if(it.y>by-34 && it.y<by+26 && Math.abs(it.x-basketX)<54+it.k.r*0.4){
+        items.splice(i,1); caught++;
+        combo++; comboT=2.2;
+        const mult = combo>=10?3 : combo>=5?2 : 1;
+        const got=it.k.pt*mult;
+        score+=got;
+        if(it.k.pt>=100){ sGold(); burst(it.x,by-20,"#ffd84d",26,220); shakeT=0.25;
+          pop(it.x,by-60,"金の魚! +"+got,"#ffd84d"); }
+        else{ sCatch(); burst(it.x,by-20, it.k.pt>=20?"#ffab40":"#ff5d5d");
+          pop(it.x,by-60,"+"+got, mult>1?"#7dff9b":"#ffffff"); }
+        if(mult>1) pop(basketX,by-100, combo+"れんぞく! x"+mult,"#7dff9b");
+        continue;
+      }
+      // 海にぽちゃん (ペナルティなし=シニア配慮)
+      if(it.y>H-86){
+        items.splice(i,1); combo=0; sSplash();
+        burst(it.x,H-90,"#9adcff",10,90);
+      }
+    }
+    comboT-=dt; if(comboT<=0) combo=0;
+  }
+  else if(scene==="result"){
+    if(justPressed && t>0.6){ sStart(); resetPlay(); scene="play"; }
+  }
+  // 共通: パーティクル / ポップ / 雲 / 舟
+  for(let i=parts.length-1;i>=0;i--){const p=parts[i]; p.age+=dt;
+    p.x+=p.vx*dt; p.y+=p.vy*dt; p.vy+=320*dt; if(p.age>p.life)parts.splice(i,1);}
+  for(let i=pops.length-1;i>=0;i--){const p=pops[i]; p.age+=dt; p.y-=40*dt; if(p.age>1)pops.splice(i,1);}
+  clouds.forEach(c=>{c.x+=c.v*dt; if(c.x>W+90)c.x=-90;});
+  boats.forEach(b=>b.p+=dt);
+  shakeT=Math.max(0,shakeT-dt);
+  justPressed=false;
+}
+
+// ===== 描画 =====
+function render(){
+  cx.save();
+  if(shakeT>0) cx.translate((Math.random()-0.5)*8*shakeT*4,(Math.random()-0.5)*8*shakeT*4);
+  // 夕焼けグラデーション
+  const g=cx.createLinearGradient(0,0,0,H);
+  g.addColorStop(0,"#2b1055"); g.addColorStop(0.35,"#7b2d8b");
+  g.addColorStop(0.62,"#e0526b"); g.addColorStop(0.8,"#ff9a4d");
+  cx.fillStyle=g; cx.fillRect(0,0,W,H);
+  // 太陽 (グロー付き)
+  const sunY=H-200+Math.sin(waveT*0.4)*4;
+  let rg=cx.createRadialGradient(W/2,sunY,10,W/2,sunY,170);
+  rg.addColorStop(0,"rgba(255,236,170,0.95)"); rg.addColorStop(0.35,"rgba(255,180,90,0.55)");
+  rg.addColorStop(1,"rgba(255,150,80,0)");
+  cx.fillStyle=rg; cx.fillRect(0,0,W,H);
+  cx.fillStyle="#ffe9a8";
+  cx.beginPath(); cx.arc(W/2,sunY,52,0,6.29); cx.fill();
+  // 雲
+  clouds.forEach(c=>{
+    cx.fillStyle="rgba(255,210,200,0.6)";
+    rr(c.x-46*c.s,c.y-13*c.s,92*c.s,26*c.s,13*c.s);
+    cx.fillStyle="rgba(255,230,220,0.7)";
+    rr(c.x-26*c.s,c.y-24*c.s,52*c.s,22*c.s,11*c.s);
+  });
+  // 海
+  const seaY=H-110;
+  const sg=cx.createLinearGradient(0,seaY,0,H);
+  sg.addColorStop(0,"#1f5f9e"); sg.addColorStop(1,"#0d2c54");
+  cx.fillStyle=sg; cx.fillRect(0,seaY,W,H-seaY);
+  // 太陽の反射きらきら
+  for(let i=0;i<14;i++){
+    const yy=seaY+8+i*7, ww=(60-i*3)*(0.8+0.4*Math.sin(waveT*3+i));
+    cx.fillStyle="rgba(255,220,140,"+(0.30-i*0.018)+")";
+    cx.fillRect(W/2-ww/2+Math.sin(waveT*2+i*1.7)*10, yy, ww, 3);
+  }
+  // 波 (2層)
+  wave(seaY,"#3a7fc1",14,0.9,waveT*1.6);
+  wave(seaY+6,"#2a6aa8",10,1.3,-waveT*1.1);
+  // 小舟シルエット
+  boats.forEach(b=>{
+    const by=seaY+16+Math.sin(b.p*1.2)*3;
+    cx.save(); cx.translate(b.x,by); cx.rotate(Math.sin(b.p)*0.05);
+    cx.fillStyle="#23133a";
+    cx.beginPath(); cx.moveTo(-30,0); cx.lineTo(30,0); cx.lineTo(18,12); cx.lineTo(-18,12);
+    cx.closePath(); cx.fill();
+    cx.fillRect(-2,-22,4,22);
+    cx.beginPath(); cx.moveTo(2,-22); cx.lineTo(20,-4); cx.lineTo(2,-4); cx.closePath(); cx.fill();
+    cx.restore();
+  });
+
+  if(scene==="title") renderTitle();
+  else { renderPlayObjects(); renderHud(); if(scene==="result") renderResult(); }
+
+  // パーティクル & ポップ (最前面)
+  parts.forEach(p=>{
+    cx.globalAlpha=Math.max(0,1-p.age/p.life);
+    cx.fillStyle=p.col;
+    cx.beginPath(); cx.arc(p.x,p.y,p.r*(1-p.age/p.life*0.5),0,6.29); cx.fill();
+    cx.globalAlpha=1;
+  });
+  pops.forEach(p=>{
+    cx.globalAlpha=Math.max(0,1-p.age);
+    outlineText(p.txt,p.x,p.y,30,p.col,"rgba(20,10,40,0.85)","center");
+    cx.globalAlpha=1;
+  });
+  cx.restore();
+}
+
+function renderPlayObjects(){
+  items.forEach(it=>it.k.draw(it.x,it.y));
+  drawBasket(basketX,H-150);
+}
+
+function renderHud(){
+  // スコア
+  outlineText("とくてん","18",36,22,"#ffe9c9","rgba(30,10,50,0.7)","left");
+  outlineText(String(score),18,80,46,"#ffffff","rgba(30,10,50,0.85)","left");
+  // のこり時間 (大きく)
+  const warn=timeLeft<=10 && scene==="play";
+  outlineText("のこり",W-18,36,22,"#ffe9c9","rgba(30,10,50,0.7)","right");
+  outlineText(Math.ceil(timeLeft)+"びょう",W-18,80,46,
+    warn? (Math.floor(waveT*4)%2?"#ff6b6b":"#ffffff") :"#ffffff","rgba(30,10,50,0.85)","right");
+  if(combo>=2) outlineText(combo+" れんぞく!",W/2,120,32,"#7dff9b","rgba(20,40,20,0.8)","center");
+}
+
+function renderTitle(){
+  cx.fillStyle="rgba(20,8,40,0.45)"; cx.fillRect(0,0,W,H);
+  drawGoldfish(W/2-130,210+Math.sin(waveT*1.5)*8);
+  drawApple(W/2+128,196+Math.cos(waveT*1.3)*8);
+  drawOrange(W/2+60,160+Math.sin(waveT*1.8)*6);
+  outlineText("うみかぜ",W/2,300,64,"#ffd84d","rgba(40,10,60,0.9)","center");
+  outlineText("キャッチ",W/2,372,64,"#ff8a5c","rgba(40,10,60,0.9)","center");
+  outlineText("おちてくる くだものを",W/2,440,26,"#ffffff","rgba(40,10,60,0.8)","center");
+  outlineText("かごで うけとめよう",W/2,476,26,"#ffffff","rgba(40,10,60,0.8)","center");
+  outlineText("おす と みぎへ / はなす と ひだりへ",W/2,524,22,"#ffe9c9","rgba(40,10,60,0.8)","center");
+  drawBasket(W/2,H-150);
+  const blink=0.6+0.4*Math.sin(waveT*4);
+  cx.globalAlpha=blink;
+  bigButton(W/2,610,"タップして はじめる");
+  cx.globalAlpha=1;
+  outlineText("デザイン見本 No.0",W/2,H-22,16,"rgba(255,255,255,0.65)","rgba(0,0,0,0.4)","center");
+}
+
+function renderResult(){
+  cx.fillStyle="rgba(20,8,40,0.6)"; cx.fillRect(0,0,W,H);
+  const rank= score>=2000?"おみごと!! 名人です": score>=1200?"すばらしい!": score>=600?"いいちょうし!":"おつかれさま!";
+  outlineText("おしまい!",W/2,250,54,"#ffd84d","rgba(40,10,60,0.9)","center");
+  outlineText("とくてん  "+score,W/2,330,48,"#ffffff","rgba(40,10,60,0.9)","center");
+  outlineText(caught+"こ キャッチ",W/2,382,28,"#ffe9c9","rgba(40,10,60,0.8)","center");
+  outlineText(rank,W/2,440,36,"#7dff9b","rgba(20,40,20,0.85)","center");
+  if(best>score) outlineText("さいこうきろく "+best,W/2,486,24,"#ffd84d","rgba(40,10,60,0.8)","center");
+  bigButton(W/2,580,"もういちど あそぶ");
+}
+
+// ===== 部品描画 =====
+function wave(y,col,amp,freq,ph){
+  cx.fillStyle=col;
+  cx.beginPath(); cx.moveTo(0,y+amp);
+  for(let x=0;x<=W;x+=8) cx.lineTo(x, y+Math.sin(x*0.02*freq+ph)*amp*0.4);
+  cx.lineTo(W,y+40); cx.lineTo(0,y+40); cx.closePath(); cx.fill();
+}
+function rr(x,y,w,h,r){ cx.beginPath();
+  cx.moveTo(x+r,y); cx.arcTo(x+w,y,x+w,y+h,r); cx.arcTo(x+w,y+h,x,y+h,r);
+  cx.arcTo(x,y+h,x,y,r); cx.arcTo(x,y,x+w,y,r); cx.closePath(); cx.fill(); }
+function outlineText(txt,x,y,size,fill,stroke,align){
+  cx.font="bold "+size+"px 'Hiragino Maru Gothic ProN','Yu Gothic UI',Meiryo,sans-serif";
+  cx.textAlign=align||"center"; cx.textBaseline="alphabetic";
+  cx.lineWidth=Math.max(4,size*0.18); cx.lineJoin="round";
+  cx.strokeStyle=stroke; cx.strokeText(txt,x,y);
+  cx.fillStyle=fill; cx.fillText(txt,x,y);
+}
+function bigButton(x,y,label){
+  const w=320,h=72;
+  cx.fillStyle="rgba(0,0,0,0.35)"; rr(x-w/2+4,y-h/2+6,w,h,36);
+  const bg=cx.createLinearGradient(0,y-h/2,0,y+h/2);
+  bg.addColorStop(0,"#ffb347"); bg.addColorStop(1,"#ff7847");
+  cx.fillStyle=bg; rr(x-w/2,y-h/2,w,h,36);
+  cx.fillStyle="rgba(255,255,255,0.35)"; rr(x-w/2+10,y-h/2+8,w-20,h*0.4,20);
+  outlineText(label,x,y+12,30,"#ffffff","rgba(120,40,0,0.7)","center");
+}
+function drawBasket(x,y){
+  cx.save(); cx.translate(x,y);
+  cx.rotate(basketVx*0.0004);
+  // 持ち手
+  cx.strokeStyle="#8a5a2b"; cx.lineWidth=8;
+  cx.beginPath(); cx.arc(0,-18,40,Math.PI*1.05,Math.PI*1.95); cx.stroke();
+  // かご本体
+  const bg=cx.createLinearGradient(0,-10,0,40);
+  bg.addColorStop(0,"#d99a4e"); bg.addColorStop(1,"#9c6526");
+  cx.fillStyle=bg;
+  cx.beginPath(); cx.moveTo(-56,-8); cx.lineTo(56,-8); cx.lineTo(42,40); cx.lineTo(-42,40);
+  cx.closePath(); cx.fill();
+  // 編み目
+  cx.strokeStyle="rgba(90,50,15,0.55)"; cx.lineWidth=3;
+  for(let i=-40;i<=40;i+=16){ cx.beginPath(); cx.moveTo(i,-8); cx.lineTo(i*0.78,40); cx.stroke(); }
+  cx.beginPath(); cx.moveTo(-50,8); cx.lineTo(50,8); cx.stroke();
+  cx.beginPath(); cx.moveTo(-46,24); cx.lineTo(46,24); cx.stroke();
+  // ふち
+  cx.fillStyle="#e8b066"; rr(-60,-14,120,12,6);
+  cx.restore();
+}
+function drawApple(x,y){
+  cx.save(); cx.translate(x,y);
+  cx.fillStyle="rgba(0,0,0,0.18)"; cx.beginPath(); cx.ellipse(0,24,18,5,0,0,6.29); cx.fill();
+  const g=cx.createRadialGradient(-8,-8,4,0,0,26);
+  g.addColorStop(0,"#ff8a8a"); g.addColorStop(0.6,"#f44336"); g.addColorStop(1,"#b71c1c");
+  cx.fillStyle=g;
+  cx.beginPath(); cx.arc(-9,2,16,0,6.29); cx.arc(9,2,16,0,6.29); cx.arc(0,-3,16,0,6.29); cx.fill();
+  cx.strokeStyle="#5d3a1a"; cx.lineWidth=4;
+  cx.beginPath(); cx.moveTo(0,-16); cx.quadraticCurveTo(3,-26,8,-28); cx.stroke();
+  cx.fillStyle="#43a047";
+  cx.beginPath(); cx.ellipse(13,-24,9,5,-0.5,0,6.29); cx.fill();
+  cx.fillStyle="rgba(255,255,255,0.55)";
+  cx.beginPath(); cx.ellipse(-8,-7,5,8,-0.5,0,6.29); cx.fill();
+  cx.restore();
+}
+function drawOrange(x,y){
+  cx.save(); cx.translate(x,y);
+  cx.fillStyle="rgba(0,0,0,0.18)"; cx.beginPath(); cx.ellipse(0,22,16,5,0,0,6.29); cx.fill();
+  const g=cx.createRadialGradient(-7,-7,3,0,0,22);
+  g.addColorStop(0,"#ffd180"); g.addColorStop(0.6,"#ff9800"); g.addColorStop(1,"#e65100");
+  cx.fillStyle=g; cx.beginPath(); cx.arc(0,0,20,0,6.29); cx.fill();
+  cx.fillStyle="rgba(255,255,255,0.3)";
+  for(let i=0;i<6;i++){ const a=i*1.05;
+    cx.beginPath(); cx.arc(Math.cos(a)*11,Math.sin(a)*11,2.2,0,6.29); cx.fill(); }
+  cx.fillStyle="#43a047";
+  cx.beginPath(); cx.ellipse(2,-19,8,4,0.3,0,6.29); cx.fill();
+  cx.fillStyle="rgba(255,255,255,0.5)";
+  cx.beginPath(); cx.ellipse(-7,-6,4,6,-0.5,0,6.29); cx.fill();
+  cx.restore();
+}
+function drawGoldfish(x,y){
+  cx.save(); cx.translate(x,y);
+  const flap=Math.sin(waveT*8)*0.35;
+  // グロー
+  let rg=cx.createRadialGradient(0,0,4,0,0,42);
+  rg.addColorStop(0,"rgba(255,220,80,0.55)"); rg.addColorStop(1,"rgba(255,220,80,0)");
+  cx.fillStyle=rg; cx.beginPath(); cx.arc(0,0,42,0,6.29); cx.fill();
+  // 尾びれ
+  cx.save(); cx.translate(16,0); cx.rotate(flap);
+  cx.fillStyle="#ffb300";
+  cx.beginPath(); cx.moveTo(0,0); cx.quadraticCurveTo(26,-18,30,-6);
+  cx.quadraticCurveTo(22,0,30,8); cx.quadraticCurveTo(24,16,0,4); cx.closePath(); cx.fill();
+  cx.restore();
+  // 体
+  const g=cx.createLinearGradient(-20,-14,10,16);
+  g.addColorStop(0,"#ffe082"); g.addColorStop(0.5,"#ffc107"); g.addColorStop(1,"#ff8f00");
+  cx.fillStyle=g;
+  cx.beginPath(); cx.ellipse(-2,0,20,14,0,0,6.29); cx.fill();
+  // 背びれ
+  cx.fillStyle="#ffca28";
+  cx.beginPath(); cx.moveTo(-8,-12); cx.quadraticCurveTo(0,-26,8,-12); cx.closePath(); cx.fill();
+  // 目
+  cx.fillStyle="#fff"; cx.beginPath(); cx.arc(-12,-3,5,0,6.29); cx.fill();
+  cx.fillStyle="#222"; cx.beginPath(); cx.arc(-13,-3,2.6,0,6.29); cx.fill();
+  // ほっぺ
+  cx.fillStyle="rgba(255,120,80,0.5)"; cx.beginPath(); cx.arc(-9,4,3.4,0,6.29); cx.fill();
+  cx.restore();
+}
+</script>
+</body>
+</html>
